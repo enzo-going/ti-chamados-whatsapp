@@ -35,6 +35,7 @@ import json
 import logging
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from ipaddress import IPv4Address
 from urllib.parse import parse_qs, urlsplit
 
 from helpdesk import config
@@ -56,6 +57,9 @@ from helpdesk.whatsapp import (
 _INBOUND_PATH = "/inbound"
 _DASHBOARD_PATH = "/dashboard"
 _WEBHOOK_PATH = "/webhook"
+_MAX_BODY_BYTES = 1024 * 1024
+_MAX_CONNECTIONS = 32
+_SOCKET_TIMEOUT_SECONDS = 10
 
 # Descrição curta do desfecho para o log operacional (sem conteúdo de mensagem).
 _OUTCOME_LOG = {
@@ -97,6 +101,7 @@ def make_handler(
     *,
     webhook_verify_token: str | None = None,
     webhook_app_secret: str | None = None,
+    webhook_only: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     """Cria o handler HTTP ligado a um ``MessageGateway`` e ao repositório.
 
@@ -115,27 +120,47 @@ def make_handler(
     work_lock = threading.Lock()
 
     class _Handler(BaseHTTPRequestHandler):
+        timeout = _SOCKET_TIMEOUT_SECONDS
+
         def do_GET(self) -> None:
             parts = urlsplit(self.path)
-            if parts.path == "/health":
+            if parts.path == _WEBHOOK_PATH:
+                self._webhook_verification(parts.query)
+            elif webhook_only:
+                self._json(404, {"error": "rota não encontrada"})
+            elif not self._local_host():
+                self._json(400, {"error": "host local inválido"})
+            elif parts.path == "/health":
                 self._json(200, {"status": "ok"})
             elif parts.path == _DASHBOARD_PATH:
                 with work_lock:
                     page = render_dashboard(repository.list_open())
                 self._html(200, page)
-            elif parts.path == _WEBHOOK_PATH:
-                self._webhook_verification(parts.query)
             else:
                 self._json(404, {"error": "rota não encontrada"})
 
         def do_POST(self) -> None:
             parts = urlsplit(self.path)
-            if parts.path == _INBOUND_PATH:
-                self._inbound()
-            elif parts.path == _WEBHOOK_PATH:
+            if parts.path == _WEBHOOK_PATH:
                 self._webhook_event()
+            elif not webhook_only and parts.path == _INBOUND_PATH:
+                if not self._local_host():
+                    self._json(400, {"error": "host local inválido"})
+                elif self.headers.get_content_type() != "application/json":
+                    self._json(415, {"error": "use application/json"})
+                else:
+                    self._inbound()
             else:
                 self._json(404, {"error": "rota não encontrada"})
+
+        def _local_host(self) -> bool:
+            hostname = self.headers.get("Host", "").partition(":")[0].lower()
+            if hostname == "localhost":
+                return True
+            try:
+                return IPv4Address(hostname).is_loopback
+            except ValueError:
+                return False
 
         # ------------------------- rotas de entrada ------------------------ #
 
@@ -242,6 +267,9 @@ def make_handler(
             if length < 0:
                 self._json(400, {"error": "Content-Length inválido"})
                 return None
+            if length > _MAX_BODY_BYTES:
+                self._json(413, {"error": "corpo excede o tamanho permitido"})
+                return None
             return length
 
         def _read_json(self) -> dict | None:
@@ -277,6 +305,28 @@ def make_handler(
     return _Handler
 
 
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    def __init__(self, *args, **kwargs):
+        self._connections = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
+
+
 def make_server(
     gateway: MessageGateway,
     repository: TicketRepository,
@@ -285,6 +335,7 @@ def make_server(
     *,
     webhook_verify_token: str | None = None,
     webhook_app_secret: str | None = None,
+    webhook_only: bool = False,
 ) -> HTTPServer:
     """Cria o servidor HTTP local. ``port=0`` escolhe uma porta livre (testes).
 
@@ -294,13 +345,23 @@ def make_server(
     ``demo send``) estouravam timeout com o painel aberto. As threads são
     daemon e o trabalho real é serializado pelo lock do handler.
     """
+    if host == "localhost":
+        host = "127.0.0.1"
+    try:
+        loopback = IPv4Address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise ValueError("o servidor deve escutar em um endereço IPv4 de loopback")
+
     handler = make_handler(
         gateway,
         repository,
         webhook_verify_token=webhook_verify_token,
         webhook_app_secret=webhook_app_secret,
+        webhook_only=webhook_only,
     )
-    return ThreadingHTTPServer((host, port), handler)
+    return _BoundedHTTPServer((host, port), handler)
 
 
 def _build_gateway(
@@ -352,6 +413,7 @@ def main() -> None:
 
     verify_token = config.whatsapp_verify_token()
     app_secret = config.whatsapp_app_secret()
+    webhook_only = args.transport == "cloud-api" or bool(verify_token or app_secret)
 
     gateway, repo = _build_gateway(args.db, transport)
     server = make_server(
@@ -361,6 +423,7 @@ def main() -> None:
         args.port,
         webhook_verify_token=verify_token,
         webhook_app_secret=app_secret,
+        webhook_only=webhook_only,
     )
     if verify_token and app_secret:
         webhook_status = "ativas (verificação + assinatura configuradas)"
@@ -369,11 +432,11 @@ def main() -> None:
             "inativas — defina "
             f"{config.WHATSAPP_VERIFY_TOKEN_ENV} e {config.WHATSAPP_APP_SECRET_ENV}"
         )
-    print(
-        f"Camada de entrada ouvindo em http://{args.host}:{args.port}{_INBOUND_PATH} "
-        f"· painel em http://{args.host}:{args.port}{_DASHBOARD_PATH} "
-        "(Ctrl+C para sair)"
-    )
+    base_url = f"http://{args.host}:{args.port}"
+    if webhook_only:
+        print(f"Webhook ouvindo em {base_url}{_WEBHOOK_PATH} (Ctrl+C para sair)")
+    else:
+        print(f"Entrada em {base_url}{_INBOUND_PATH} · painel em {base_url}{_DASHBOARD_PATH}")
     print(
         f"  transporte de saída: {args.transport} · rotas {_WEBHOOK_PATH}: "
         f"{webhook_status}"
