@@ -13,6 +13,10 @@ try {
         }
     }
 
+    & $buildPython -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Building the Windows app requires Python 3.11 or newer. Recreate .venv-build with a supported interpreter."
+    }
     & $buildPython -m pip install --disable-pip-version-check -r requirements-build.txt
     if ($LASTEXITCODE -ne 0) {
         throw "Could not install the isolated build dependency."

@@ -200,6 +200,7 @@ class TestHttpLocal(unittest.TestCase):
         conexao = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
             conexao.putrequest("POST", "/inbound")
+            conexao.putheader("Content-Type", "application/json")
             tamanho = str(len(corpo)) if content_length is None else content_length
             conexao.putheader("Content-Length", tamanho)
             conexao.endheaders()
@@ -228,6 +229,30 @@ class TestHttpLocal(unittest.TestCase):
                 status, corpo = self._post_cru(b"{}", content_length=valor)
                 self.assertEqual(status, 400)
                 self.assertEqual(corpo["error"], "Content-Length inválido")
+
+    def test_content_length_acima_do_limite_e_413(self):
+        status, _ = self._post_cru(b"", content_length=str(1024 * 1024 + 1))
+        self.assertEqual(status, 413)
+
+
+class TestHttpWebhookOnly(unittest.TestCase):
+    def test_rotas_locais_ocultas(self):
+        repo = InMemoryTicketRepository()
+        gateway, _ = make_gateway(repo)
+        with make_server(gateway, repo, port=0, webhook_only=True) as server:
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                inbound = urllib.request.Request(f"http://127.0.0.1:{port}/inbound", method="POST")
+                for request in (inbound, f"http://127.0.0.1:{port}/dashboard"):
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(request, timeout=5)
+                    self.assertEqual(error.exception.code, 404)
+                self.assertEqual(repo.all(), [])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":

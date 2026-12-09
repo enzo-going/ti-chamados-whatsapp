@@ -67,7 +67,7 @@ def verify_webhook(params: Mapping[str, str], verify_token: str) -> str | None:
     if params.get("hub.mode") != "subscribe":
         return None
     received = params.get("hub.verify_token") or ""
-    if not hmac.compare_digest(received, verify_token):
+    if not hmac.compare_digest(received.encode("utf-8"), verify_token.encode("utf-8")):
         return None
     return params.get("hub.challenge", "")
 
@@ -90,7 +90,7 @@ def valid_signature(app_secret: str, body: bytes, signature_header: str | None) 
         return False
     received = signature_header[len(_SIGNATURE_PREFIX):].strip().lower()
     expected = hmac.new(app_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(received, expected)
+    return hmac.compare_digest(received.encode("utf-8"), expected.encode("ascii"))
 
 
 # --------------------------------------------------------------------------- #

@@ -62,6 +62,9 @@ python -m helpdesk.http_app --db teste.sqlite3 --transport cloud-api
 
 O resumo de inicialização deve mostrar as rotas `/webhook` **ativas** e o
 transporte **`cloud-api`**.
+Nesse modo apenas `GET /webhook` e `POST /webhook` estão disponíveis. O painel
+e o ingresso de simulação ficam disponíveis no modo local sem credenciais,
+com banco separado da integração.
 
 ## 4. Expor o `127.0.0.1` por um túnel HTTPS temporário
 
